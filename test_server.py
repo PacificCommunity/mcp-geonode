@@ -613,3 +613,18 @@ def test_create_group_is_registered_in_cli():
     from mcp_geonode.cli import TOOL_NAMES
 
     assert "create_group" in TOOL_NAMES
+
+
+def test_list_resources_filters_by_region_with_api_field_name(monkeypatch):
+    fake = _ScriptedClient({"resources": [], "total": 0})
+    monkeypatch.setattr(server, "get_client", lambda: fake)
+
+    _run(server.list_resources(region="Fiji"))
+
+    _, endpoint, kwargs = fake.calls[0]
+    assert endpoint == "resources"
+    params = kwargs["params"]
+    # GeoNode's resource serializer exposes the field as "regions" (plural);
+    # filter{region.name} is rejected with "Invalid filter field: region".
+    assert params["filter{regions.name}"] == "Fiji"
+    assert "filter{region.name}" not in params

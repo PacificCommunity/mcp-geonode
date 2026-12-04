@@ -726,7 +726,7 @@ async def list_resources(
         category: Filter by category identifier
         keywords: Filter by keyword name
         thesaurus_keywords: Filter by thesaurus keyword term
-        region: Filter by region name
+        region: Filter by exact region name (see list_regions; region codes are not accepted)
         group: Filter by group name
         owner: Filter by owner username
         extent: Bounding box extent as "minx,miny,maxx,maxy"
@@ -760,7 +760,7 @@ async def list_resources(
     if group:
         params["filter{group.name}"] = group
     if region:
-        params["filter{region.name}"] = region
+        params["filter{regions.name}"] = region
     if owner:
         params["filter{owner.username}"] = owner
     if extent:

@@ -224,7 +224,7 @@ GEONODE_TOKEN=your_api_token
 ```python
 # List all regions
 list_regions()
-# Filter by region name
+# Filter by region code or name
 list_regions(filters={"filter{code}": "FJI"})
 list_regions(filters={"filter{name}": "Fiji"})
 ```
@@ -240,7 +240,7 @@ list_resources(resource_type="dataset")
 # Search with text query
 list_resources(search="climate", page=1, page_size=10)
 
-# Filter by region
+# Filter by region (exact name, as returned by list_regions)
 list_resources(region="Pacific")
 
 # Search groups
