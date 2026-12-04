@@ -220,7 +220,7 @@ List and search GeoNode resources.
 - `category` (optional): Filter by category identifier
 - `keywords` (optional): Filter by keyword name
 - `thesaurus_keywords` (optional): Filter by thesaurus keyword term (`tkeywords`)
-- `region` (optional): Filter by region name
+- `region` (optional): Filter by exact region name, as returned by `list_regions`. Region codes (e.g. `FJI`) are not accepted.
 - `group_name` (optional): Filter by group name
 - `owner` (optional): Filter by owner username
 - `extent` (optional): Bounding box as "minx,miny,maxx,maxy"
@@ -250,8 +250,7 @@ list_resources(search="climate")
 # Search only in titles for datasets
 list_resources(query="temperature", search_fields=["title"], resource_type="dataset")
 
-# Filter by region
-list_resources(region="Pacific")
+# Filter by region (exact name, as returned by list_regions)list_resources(region="Pacific")
 
 # Filter by thesaurus keyword term
 list_resources(thesaurus_keywords="Ocean and Maritime")
@@ -408,7 +407,7 @@ Update metadata for a dataset.
 - `owner` (optional): Owner contact object with `id` and `label`
 - `point_of_contact` (optional): Point-of-contact object with `id` and `label`
 - `hkeywords` (optional): Pre-split list from CSV `Keywords` column.
-- `regions` (optional): List of region names. Each region is resolved to its ID via `/api/v2/regions` with `filter{title}`
+- `regions` (optional): List of region names. Each region is resolved to its ID via `/api/v2/regions` with `filter{name}` (3-character values are looked up with `filter{code}`)
 - `temporal_extent_start` (optional): Temporal extent start datetime/date (sent as `temporal_extent_start`)
 - `temporal_extent_end` (optional): Temporal extent end datetime/date (sent as `temporal_extent_end`)
 - `attribution` (optional): Attribution statement
@@ -455,7 +454,7 @@ When `hkeywords` is provided, values are trimmed, deduplicated, and sent as:
 
 When `maintenance_frequency` is provided, the tool accepts either a valid frequency code or the full label and normalizes it to the canonical code before patching.
 
-When `regions` are provided, each region name is resolved to its ID via `/api/v2/regions` with `filter{title}` and transformed to:
+When `regions` are provided, each region name is resolved to its ID via `/api/v2/regions` with `filter{name}` (`filter{code}` for 3-character values) and transformed to:
 `[{"id": <resolved_id>, "name": <resolved_name>}, ...]`.
 
 When temporal extent values are provided, they are sent as top-level fields:
