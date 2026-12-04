@@ -2,6 +2,8 @@
 
 A Model Context Protocol (MCP) server for interacting with GeoNode APIs. This server provides comprehensive access to GeoNode functionality including resource management, user administration, data uploads/downloads, and permission management.
 
+*Unofficial community project by SPC — not affiliated with or endorsed by the GeoNode project.*
+
 ## Features
 
 ### Resource Management
@@ -34,15 +36,33 @@ A Model Context Protocol (MCP) server for interacting with GeoNode APIs. This se
 
 Requires Python 3.13+ and MCP Python SDK 2.x.
 
+### Install from PyPI
+
+```bash
+pip install mcp-geonode
+```
+
+Or run it without installing, using uv:
+
+```bash
+uvx mcp-geonode
+```
+
+The command-line tool is installed alongside the server:
+
+```bash
+mcp-geonode-cli --version
+```
+
 ### Install from Git
 
-Install straight from the repository — no clone needed:
+To track the repository instead of a release:
 
 ```bash
 pip install "git+https://github.com/PacificCommunity/geonode-mcp.git"
 ```
 
-Or run it without installing, using uv:
+Or without installing:
 
 ```bash
 uvx --from "git+https://github.com/PacificCommunity/geonode-mcp.git" mcp-geonode
@@ -55,6 +75,8 @@ git clone https://github.com/PacificCommunity/geonode-mcp.git
 cd geonode-mcp
 pip install .            # add the [env] extra to read a local .env file: pip install ".[env]"
 ```
+
+Note: `pip install mcp-geonode` installs the released package without the `[env]` extra; add `mcp-geonode[env]` if you want `.env` file support.
 
 ### Run the server
 
@@ -122,6 +144,8 @@ The server will automatically load configuration on startup. Use the `get_config
 `.env` support is optional. It requires `python-dotenv`:
 
 ```bash
+pip install "mcp-geonode[env]"     # from PyPI
+uvx --with python-dotenv mcp-geonode
 pip install ".[env]"              # from a clone
 uvx --with python-dotenv --from . mcp-geonode
 ```
@@ -150,7 +174,7 @@ Most hosts pass configuration as environment variables. Example for opencode (`o
     "servers": {
       "geonode": {
         "type": "local",
-        "command": ["uvx", "--from", "git+https://github.com/PacificCommunity/geonode-mcp.git", "mcp-geonode"],
+        "command": ["uvx", "mcp-geonode"],
         "environment": {
           "GEONODE_BASE_URL": "https://geonode.pacificdata.org",
           "GEONODE_USERNAME": "your_username",
@@ -163,6 +187,8 @@ Most hosts pass configuration as environment variables. Example for opencode (`o
 ```
 
 Claude Desktop, Cursor, and VS Code use the same shape with `env` instead of `environment`, and a `command`/`args` pair instead of `command` as a list. Use `{env:...}` (opencode) or your host's own indirection so the secret stays out of version control.
+
+If the package is installed globally (`pip install mcp-geonode`) rather than run through `uvx`, use `"command": "mcp-geonode"` (Claude Desktop/Cursor) or `"command": "mcp-geonode", "args": []` instead.
 
 Server logs are written to `./geonode-mcp.log` by default, which is useful when the MCP host hides stderr. Set `GEONODE_LOG_FILE` to change the path.
 

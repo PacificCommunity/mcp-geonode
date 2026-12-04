@@ -4,6 +4,19 @@ dynamic = ["version"]
 description = "Model Context Protocol server for GeoNode API"
 readme = "README.md"
 requires-python = ">=3.13"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Pacific Community (SPC)" },
+    { name = "Thomas Tilak" },
+]
+keywords = ["mcp", "geonode", "model-context-protocol", "gis", "geospatial"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: GIS",
+]
 dependencies = [
     "mcp>=2.3,<3",
     "httpx>=0.25.0",
@@ -24,6 +37,29 @@ packages = ["mcp_geonode"]
 [project.scripts]
 mcp-geonode = "mcp_geonode:main"
 mcp-geonode-cli = "mcp_geonode.cli:main_cli"
+
+[project.urls]
+Homepage = "https://github.com/PacificCommunity/geonode-mcp"
+Repository = "https://github.com/PacificCommunity/geonode-mcp"
+Issues = "https://github.com/PacificCommunity/geonode-mcp/issues"
+Changelog = "https://github.com/PacificCommunity/geonode-mcp/releases"
+
+[tool.hatch.build.targets.sdist]
+# Keep runtime logs, the lock file and dev-only files out of the sdist.
+exclude = [
+    "*.log",
+    "uv.lock",
+    "test_*.py",
+    "Dockerfile",
+    ".dockerignore",
+    "requirements.txt",
+    ".python-version",
+    "AGENTS.md",
+    "docs",
+    ".superpowers",
+    ".github",
+    ".gitignore",
+]
 
 [project.optional-dependencies]
 env = [
