@@ -58,9 +58,8 @@ jobs:
     name: Publish to PyPI
     needs: build
     runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/project/mcp-geonode/
+    permissions:
+      id-token: write
     steps:
       - name: Download distributions
         uses: actions/download-artifact@v8
@@ -68,11 +67,9 @@ jobs:
           name: dist
           path: dist/
 
-      # Uses an API token from the PYPI_API_TOKEN repository secret.
-      # To switch to Trusted Publishing, delete the `password` input, add
-      # `permissions: id-token: write` to this job, and register the
-      # "pypi" environment as a publisher on PyPI.
+      # Trusted Publishing: no token or secret is involved. PyPI verifies the
+      # OIDC identity of this workflow, so the pending publisher must use
+      # repository PacificCommunity/mcp-geonode, workflow release.yml and no
+      # environment name.
       - name: Publish
         uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          password: ${{ secrets.PYPI_API_TOKEN }}
