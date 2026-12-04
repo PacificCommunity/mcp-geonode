@@ -59,20 +59,20 @@ mcp-geonode-cli --version
 To track the repository instead of a release:
 
 ```bash
-pip install "git+https://github.com/PacificCommunity/geonode-mcp.git"
+pip install "git+https://github.com/PacificCommunity/mcp-geonode.git"
 ```
 
 Or without installing:
 
 ```bash
-uvx --from "git+https://github.com/PacificCommunity/geonode-mcp.git" mcp-geonode
+uvx --from "git+https://github.com/PacificCommunity/mcp-geonode.git" mcp-geonode
 ```
 
 ### Install from a clone
 
 ```bash
-git clone https://github.com/PacificCommunity/geonode-mcp.git
-cd geonode-mcp
+git clone https://github.com/PacificCommunity/mcp-geonode.git
+cd mcp-geonode
 pip install .            # add the [env] extra to read a local .env file: pip install ".[env]"
 ```
 

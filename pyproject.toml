@@ -39,10 +39,10 @@ mcp-geonode = "mcp_geonode:main"
 mcp-geonode-cli = "mcp_geonode.cli:main_cli"
 
 [project.urls]
-Homepage = "https://github.com/PacificCommunity/geonode-mcp"
-Repository = "https://github.com/PacificCommunity/geonode-mcp"
-Issues = "https://github.com/PacificCommunity/geonode-mcp/issues"
-Changelog = "https://github.com/PacificCommunity/geonode-mcp/releases"
+Homepage = "https://github.com/PacificCommunity/mcp-geonode"
+Repository = "https://github.com/PacificCommunity/mcp-geonode"
+Issues = "https://github.com/PacificCommunity/mcp-geonode/issues"
+Changelog = "https://github.com/PacificCommunity/mcp-geonode/releases"
 
 [tool.hatch.build.targets.sdist]
 # Keep runtime logs, the lock file and dev-only files out of the sdist.
