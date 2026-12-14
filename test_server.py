@@ -72,6 +72,7 @@ def test_registered_tools_include_expected():
         "download_resource",
         "download_asset",
         "replace_dataset",
+        "update_dataset_resource",
     ):
         assert expected in names
 
@@ -122,6 +123,57 @@ def test_delete_resource_falls_back_for_older_geonode(monkeypatch):
     assert "deleted successfully" in result["message"]
 
 
+def test_delete_resource_polls_async_execution(monkeypatch):
+    async def _no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(server.asyncio, "sleep", _no_sleep)
+    fake = _ScriptedClient(
+        {"execution_id": "exec-delete"},
+        {"status": "finished"},
+        _http_error(404),
+    )
+    monkeypatch.setattr(server, "get_client", lambda: fake)
+
+    result = _run(server.delete_resource(44))
+
+    assert fake.calls[0][:2] == ("DELETE", "resources/44/delete")
+    assert fake.calls[1][:2] == ("GET", "executionrequest/exec-delete")
+    assert fake.calls[2][:2] == ("GET", "resources/44")
+    assert "deleted successfully" in result["message"]
+
+
+def test_update_dataset_resource_uses_async_resource_service(monkeypatch):
+    async def _no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(server.asyncio, "sleep", _no_sleep)
+    fake = _ScriptedClient(
+        {"dataset": {"uuid": "uuid-1088", "alternate": "geonode:clone"}},
+        {"execution_id": "exec-update"},
+        {"request": {"status": "finished"}},
+        {"dataset": {"uuid": "uuid-1088", "alternate": "geonode:fm_municipality_aal"}},
+    )
+    monkeypatch.setattr(server, "get_client", lambda: fake)
+
+    result = _run(
+        server.update_dataset_resource(
+            1088, {"alternate": "geonode:fm_municipality_aal"}
+        )
+    )
+
+    assert fake.calls[0][:2] == ("GET", "datasets/1088")
+    assert fake.calls[1][:2] == ("PUT", "resources/1088/update")
+    assert fake.calls[1][2]["data"] == {
+        "id": "uuid-1088",
+        "vals": '{"alternate": "geonode:fm_municipality_aal"}',
+        "notify": "false",
+    }
+    assert fake.calls[1][2]["form"] is True
+    assert fake.calls[2][:2] == ("GET", "executionrequest/exec-update")
+    assert result["changed"] == {"alternate": "geonode:fm_municipality_aal"}
+
+
 def test_replace_dataset_posts_replace_action(monkeypatch, tmp_path):
     shp = tmp_path / "fm.shp"
     shp.write_bytes(b"shapefile")
@@ -133,7 +185,12 @@ def test_replace_dataset_posts_replace_action(monkeypatch, tmp_path):
 
     method, endpoint, kwargs = fake.calls[0]
     assert (method, endpoint) == ("POST", "uploads/upload")
-    assert kwargs["data"] == {"action": "replace", "resource_pk": "256"}
+    assert kwargs["data"] == {
+        "action": "replace",
+        "resource_pk": "256",
+        "overwrite_existing_layer": "True",
+        "store_spatial_files": "True",
+    }
     assert set(kwargs["files"]) == {"base_file", "dbf_file"}
     assert result == {"execution_id": "exec-replace"}
 

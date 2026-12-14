@@ -31,6 +31,7 @@ TOOL_NAMES = (
     "delete_resource",
     "update_dataset_metadata",
     "update_dataset_settings",
+    "update_dataset_resource",
     "set_dataset_thumbnail",
     "list_users",
     "get_user_details",

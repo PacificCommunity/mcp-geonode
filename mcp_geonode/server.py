@@ -8,6 +8,7 @@ It supports resource listing, searching, uploading, downloading, user management
 
 import asyncio
 import base64
+import json
 import logging
 import math
 import os
@@ -366,6 +367,7 @@ class GeoNodeClient:
         params: Optional[Dict[str, Any]] = None,
         data: Optional[Dict[str, Any]] = None,
         files: Optional[Dict[str, Any]] = None,
+        form: bool = False,
     ) -> Dict[str, Any]:
         """Make HTTP request to GeoNode API."""
         url = f"{self.api_base}/{endpoint.lstrip('/')}"
@@ -396,7 +398,12 @@ class GeoNodeClient:
                 )
             else:
                 response = await client.request(
-                    method, url, headers=self.headers, params=params, json=data
+                    method,
+                    url,
+                    headers=self.headers,
+                    params=params,
+                    data=data if form else None,
+                    json=None if form else data,
                 )
 
             logger.debug(
@@ -1332,7 +1339,15 @@ async def replace_dataset(
             return {"error": f"File not found: {base_file_path}"}
 
         files = _dataset_upload_files(base_file_path)
-        data = {"action": "replace", "resource_pk": str(resource_pk)}
+        # Match the GeoNode 5 UI replace operation: action=replace plus
+        # overwrite_existing_layer stops the importer creating a clone with a
+        # UUID-suffixed alternate.
+        data = {
+            "action": "replace",
+            "resource_pk": str(resource_pk),
+            "overwrite_existing_layer": "True",
+            "store_spatial_files": "True",
+        }
 
         async with upload_semaphore:
             result = await client.request(
@@ -1566,14 +1581,64 @@ async def delete_resource(resource_id: int) -> Dict[str, Any]:
     client = get_client()
 
     try:
+        handle = None
         try:
-            # GeoNode 5 exposes deletion as a sub-resource; older releases
-            # accept DELETE on the resource itself.
-            await client.request("DELETE", f"resources/{resource_id}/delete")
+            # GeoNode 5 exposes deletion as a sub-resource and runs it
+            # asynchronously; older releases accept DELETE on the resource.
+            handle = await client.request("DELETE", f"resources/{resource_id}/delete")
         except httpx.HTTPStatusError as e:
             if e.response.status_code not in (404, 405):
                 raise
-            await client.request("DELETE", f"resources/{resource_id}")
+            handle = await client.request("DELETE", f"resources/{resource_id}")
+
+        execution_id = handle.get("execution_id") if isinstance(handle, dict) else None
+        if execution_id:
+            execution = {}
+            for _ in range(30):
+                await asyncio.sleep(1)
+                execution = await client.request(
+                    "GET", f"executionrequest/{execution_id}"
+                )
+                if isinstance(execution, dict) and isinstance(
+                    execution.get("request"), dict
+                ):
+                    execution = execution["request"]
+                state = execution.get("status")
+                if state == "finished":
+                    try:
+                        await client.request("GET", f"resources/{resource_id}")
+                    except httpx.HTTPStatusError as verify_err:
+                        if verify_err.response.status_code == 404:
+                            return {
+                                "message": (
+                                    f"Resource {resource_id} deleted successfully"
+                                ),
+                                "execution": execution,
+                            }
+                        raise
+                    return {
+                        "error": (
+                            f"Deletion of resource {resource_id} reported finished "
+                            "but the resource still exists"
+                        ),
+                        "execution": execution,
+                    }
+                if state == "failed":
+                    return {
+                        "error": (
+                            f"Deletion of resource {resource_id} failed: "
+                            f"{execution.get('log') or 'see execution request'}"
+                        ),
+                        "execution": execution,
+                    }
+            return {
+                "message": (
+                    f"Deletion of resource {resource_id} was accepted but has "
+                    "not finished yet"
+                ),
+                "execution": execution,
+            }
+
         return {"message": f"Resource {resource_id} deleted successfully"}
     except TimeoutError:
         # The DELETE itself timed out client-side, so we don't actually know
@@ -1964,6 +2029,94 @@ async def update_dataset_settings(
         return dataset_update_result
     except Exception as e:
         return {"error": f"Failed to update dataset settings: {e}"}
+
+
+@mcp.tool()
+async def update_dataset_resource(
+    dataset_id: int,
+    values: Dict[str, Any],
+    notify: bool = False,
+) -> Dict[str, Any]:
+    """
+    Update Dataset model fields through GeoNode's async resource service.
+
+    Use this for fields the metadata editor and the dataset serializer do not
+    expose, such as ``name``, ``alternate``, ``store``, ``workspace`` or
+    ``typename``. The change runs asynchronously; this tool waits for the
+    execution to finish and reads the dataset back.
+
+    Args:
+        dataset_id: pk of the dataset to update
+        values: Dataset fields to set, e.g. {"alternate": "geonode:layer"};
+            relation fields such as ``default_style`` take the style pk
+        notify: Whether GeoNode should notify users about the update
+
+    Returns:
+        Dictionary containing the final execution and the changed fields
+    """
+    client = get_client()
+
+    try:
+        before_payload = await client.request("GET", f"datasets/{dataset_id}")
+        before = before_payload.get("dataset") or before_payload
+        uuid = before.get("uuid")
+        if not uuid:
+            return {"error": f"Dataset {dataset_id} has no uuid"}
+
+        handle = await client.request(
+            "PUT",
+            f"resources/{dataset_id}/update",
+            data={
+                "id": uuid,
+                "vals": json.dumps(values),
+                "notify": "true" if notify else "false",
+            },
+            form=True,
+        )
+        execution_id = handle.get("execution_id") if isinstance(handle, dict) else None
+        execution: Dict[str, Any] = {}
+        if execution_id:
+            for _ in range(15):
+                await asyncio.sleep(1)
+                execution = await client.request(
+                    "GET", f"executionrequest/{execution_id}"
+                )
+                if isinstance(execution, dict) and isinstance(
+                    execution.get("request"), dict
+                ):
+                    execution = execution["request"]
+                if execution.get("status") == "finished":
+                    break
+                if execution.get("status") == "failed":
+                    return {
+                        "error": (
+                            "Resource update failed: "
+                            f"{execution.get('log') or 'see execution request'}"
+                        ),
+                        "execution": execution,
+                    }
+            else:
+                return {
+                    "message": "Update was accepted but has not finished yet",
+                    "execution": execution,
+                    "execution_id": execution_id,
+                }
+
+        after_payload = await client.request("GET", f"datasets/{dataset_id}")
+        after = after_payload.get("dataset") or after_payload
+        changed = {
+            key: after.get(key)
+            for key in values
+            if before.get(key) != after.get(key)
+        }
+        return {
+            "message": "Dataset resource updated",
+            "requested": values,
+            "changed": changed,
+            "execution": execution,
+        }
+    except Exception as e:
+        return {"error": f"Failed to update dataset resource: {e}"}
 
 
 @mcp.tool()
