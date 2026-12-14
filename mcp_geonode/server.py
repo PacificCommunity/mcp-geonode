@@ -1231,6 +1231,32 @@ async def download_asset(
     }
 
 
+def _dataset_upload_files(base_file_path: str) -> Dict[str, Any]:
+    """Build the multipart files mapping for a dataset upload or replace."""
+    files: Dict[str, Any] = {}
+    base_name = os.path.splitext(base_file_path)[0]
+    file_ext = os.path.splitext(base_file_path)[1].lower()
+
+    with open(base_file_path, "rb") as f:
+        files["base_file"] = (
+            os.path.basename(base_file_path),
+            f.read(),
+            "application/octet-stream",
+        )
+
+    if file_ext == ".shp":
+        for ext in [".dbf", ".shx", ".prj", ".sld"]:
+            support_file = base_name + ext
+            if os.path.exists(support_file):
+                with open(support_file, "rb") as f:
+                    files[ext[1:] + "_file"] = (
+                        os.path.basename(support_file),
+                        f.read(),
+                        "application/octet-stream",
+                    )
+    return files
+
+
 @mcp.tool()
 async def upload_dataset(
     base_file_path: str,
@@ -1259,31 +1285,7 @@ async def upload_dataset(
         if not os.path.exists(base_file_path):
             return {"error": f"File not found: {base_file_path}"}
 
-        # Prepare files for upload
-        files = {}
-        base_name = os.path.splitext(base_file_path)[0]
-        file_ext = os.path.splitext(base_file_path)[1].lower()
-
-        # Main file
-        with open(base_file_path, "rb") as f:
-            files["base_file"] = (
-                os.path.basename(base_file_path),
-                f.read(),
-                "application/octet-stream",
-            )
-
-        # For shapefiles, include supporting files
-        if file_ext == ".shp":
-            for ext in [".dbf", ".shx", ".prj", ".sld"]:
-                support_file = base_name + ext
-                if os.path.exists(support_file):
-                    with open(support_file, "rb") as f:
-                        field_name = ext[1:] + "_file"  # .dbf -> dbf_file
-                        files[field_name] = (
-                            os.path.basename(support_file),
-                            f.read(),
-                            "application/octet-stream",
-                        )
+        files = _dataset_upload_files(base_file_path)
 
         # Prepare form data
         data = {}
@@ -1303,6 +1305,42 @@ async def upload_dataset(
         return result
     except Exception as e:
         return {"error": f"Failed to upload dataset: {e}"}
+
+
+@mcp.tool()
+async def replace_dataset(
+    base_file_path: str,
+    resource_pk: int,
+) -> Dict[str, Any]:
+    """
+    Replace the data of an existing dataset in place.
+
+    Uses GeoNode's importer ``action=replace``, which keeps the dataset's pk,
+    uuid, metadata, permissions and style while replacing its features.
+
+    Args:
+        base_file_path: Path to the replacement dataset file (e.g. .shp, .gpkg)
+        resource_pk: pk of the dataset whose data should be replaced
+
+    Returns:
+        Dictionary containing the importer execution information
+    """
+    client = get_client()
+
+    try:
+        if not os.path.exists(base_file_path):
+            return {"error": f"File not found: {base_file_path}"}
+
+        files = _dataset_upload_files(base_file_path)
+        data = {"action": "replace", "resource_pk": str(resource_pk)}
+
+        async with upload_semaphore:
+            result = await client.request(
+                "POST", "uploads/upload", data=data, files=files
+            )
+        return result
+    except Exception as e:
+        return {"error": f"Failed to replace dataset: {e}"}
 
 
 @mcp.tool()
@@ -1528,7 +1566,14 @@ async def delete_resource(resource_id: int) -> Dict[str, Any]:
     client = get_client()
 
     try:
-        await client.request("DELETE", f"resources/{resource_id}")
+        try:
+            # GeoNode 5 exposes deletion as a sub-resource; older releases
+            # accept DELETE on the resource itself.
+            await client.request("DELETE", f"resources/{resource_id}/delete")
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code not in (404, 405):
+                raise
+            await client.request("DELETE", f"resources/{resource_id}")
         return {"message": f"Resource {resource_id} deleted successfully"}
     except TimeoutError:
         # The DELETE itself timed out client-side, so we don't actually know

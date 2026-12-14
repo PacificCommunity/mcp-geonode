@@ -26,6 +26,7 @@ TOOL_NAMES = (
     "download_resource",
     "download_asset",
     "upload_dataset",
+    "replace_dataset",
     "upload_document",
     "delete_resource",
     "update_dataset_metadata",

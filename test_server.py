@@ -71,6 +71,7 @@ def test_registered_tools_include_expected():
         "list_resources",
         "download_resource",
         "download_asset",
+        "replace_dataset",
     ):
         assert expected in names
 
@@ -98,6 +99,43 @@ def test_download_resource_without_urls(monkeypatch):
 
     result = _run(server.download_resource(2071))
     assert "error" in result
+
+
+def test_delete_resource_uses_geonode5_endpoint(monkeypatch):
+    fake = _ScriptedClient({})
+    monkeypatch.setattr(server, "get_client", lambda: fake)
+
+    result = _run(server.delete_resource(44))
+
+    assert fake.calls[0][:2] == ("DELETE", "resources/44/delete")
+    assert "deleted successfully" in result["message"]
+
+
+def test_delete_resource_falls_back_for_older_geonode(monkeypatch):
+    fake = _ScriptedClient(_http_error(404), {})
+    monkeypatch.setattr(server, "get_client", lambda: fake)
+
+    result = _run(server.delete_resource(44))
+
+    assert fake.calls[0][:2] == ("DELETE", "resources/44/delete")
+    assert fake.calls[1][:2] == ("DELETE", "resources/44")
+    assert "deleted successfully" in result["message"]
+
+
+def test_replace_dataset_posts_replace_action(monkeypatch, tmp_path):
+    shp = tmp_path / "fm.shp"
+    shp.write_bytes(b"shapefile")
+    (tmp_path / "fm.dbf").write_bytes(b"dbf")
+    fake = _ScriptedClient({"execution_id": "exec-replace"})
+    monkeypatch.setattr(server, "get_client", lambda: fake)
+
+    result = _run(server.replace_dataset(str(shp), 256))
+
+    method, endpoint, kwargs = fake.calls[0]
+    assert (method, endpoint) == ("POST", "uploads/upload")
+    assert kwargs["data"] == {"action": "replace", "resource_pk": "256"}
+    assert set(kwargs["files"]) == {"base_file", "dbf_file"}
+    assert result == {"execution_id": "exec-replace"}
 
 
 def test_upload_document_posts_to_importer(monkeypatch, tmp_path):
