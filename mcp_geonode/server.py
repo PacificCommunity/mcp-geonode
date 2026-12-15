@@ -8,6 +8,8 @@ It supports resource listing, searching, uploading, downloading, user management
 
 import asyncio
 import base64
+from html import unescape
+from html.parser import HTMLParser
 import json
 import logging
 import math
@@ -177,6 +179,14 @@ PERMISSION_RETRY_DELAY_SECONDS = 1.0
 # asks for metadata that the importer cannot set at creation time.
 DOCUMENT_IMPORT_POLL_INTERVAL_SECONDS = 1.0
 DOCUMENT_IMPORT_MAX_POLLS = 60
+
+# Dataset replace is asynchronous and resets metadata; poll before restoring it.
+REPLACE_IMPORT_POLL_INTERVAL_SECONDS = 1.0
+REPLACE_IMPORT_MAX_POLLS = 60
+_HTML_LIKE_PATTERN = re.compile(r"<\s*/?\s*[a-zA-Z][^>]*>")
+_DANGEROUS_HTML_TAGS = frozenset(
+    {"script", "style", "noscript", "iframe", "object", "embed"}
+)
 
 
 def _safe_filename(name: Optional[str], fallback: str) -> str:
@@ -1264,6 +1274,71 @@ def _dataset_upload_files(base_file_path: str) -> Dict[str, Any]:
     return files
 
 
+class _MetadataTextExtractor(HTMLParser):
+    """Collect visible text while dropping dangerous tag contents."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._parts: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        if tag.lower() in _DANGEROUS_HTML_TAGS:
+            self._skip_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in _DANGEROUS_HTML_TAGS and self._skip_depth:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self._parts.append(data)
+
+    def get_text(self) -> str:
+        return "".join(self._parts)
+
+
+def _sanitize_metadata_restore_value(value: Any) -> Any:
+    """Recursively strip HTML-like markup from strings, mimicking GeoNode's sanitizer."""
+    if isinstance(value, dict):
+        return {
+            key: _sanitize_metadata_restore_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_metadata_restore_value(item) for item in value]
+    if isinstance(value, str):
+        normalized = unescape(value)
+        if not _HTML_LIKE_PATTERN.search(normalized):
+            return value
+        extractor = _MetadataTextExtractor()
+        extractor.feed(normalized)
+        extractor.close()
+        return extractor.get_text()
+    return value
+
+
+def _build_replace_metadata_restore_payload(
+    metadata: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Build the PATCH metadata/instance payload needed to restore replace-clobbered data."""
+    if not isinstance(metadata, dict):
+        raise ValueError("Metadata snapshot must be a JSON object")
+
+    payload: Dict[str, Any] = {}
+    if "title" in metadata:
+        payload["title"] = _sanitize_metadata_restore_value(metadata["title"])
+    if "contacts" in metadata:
+        payload["contacts"] = _sanitize_metadata_restore_value(metadata["contacts"])
+    for key, value in metadata.items():
+        if key in {"uuid", "title", "contacts"}:
+            continue
+        sanitized = _sanitize_metadata_restore_value(value)
+        if sanitized != value:
+            payload[key] = sanitized
+    return payload
+
+
 @mcp.tool()
 async def upload_dataset(
     base_file_path: str,
@@ -1320,24 +1395,41 @@ async def replace_dataset(
     resource_pk: int,
 ) -> Dict[str, Any]:
     """
-    Replace the data of an existing dataset in place.
+    Replace the data of an existing dataset in place and restore its metadata.
 
     Uses GeoNode's importer ``action=replace``, which keeps the dataset's pk,
-    uuid, metadata, permissions and style while replacing its features.
+    uuid, permissions and style while replacing its features. GeoNode resets
+    the title and owner during replace, so this tool snapshots metadata before
+    uploading, waits for the asynchronous execution to finish, then restores
+    the title and contacts (owner) plus sanitized values for metadata fields
+    containing HTML-like markup so GeoNode's sanitizer accepts the update.
 
     Args:
         base_file_path: Path to the replacement dataset file (e.g. .shp, .gpkg)
         resource_pk: pk of the dataset whose data should be replaced
 
     Returns:
-        Dictionary containing the importer execution information
+        Dictionary containing the importer execution information and
+        ``metadata_restored`` field names, or warnings on timeout/restore failure
     """
     client = get_client()
 
-    try:
-        if not os.path.exists(base_file_path):
-            return {"error": f"File not found: {base_file_path}"}
+    if not os.path.exists(base_file_path):
+        return {"error": f"File not found: {base_file_path}"}
 
+    try:
+        metadata_before = await client.request(
+            "GET", f"metadata/instance/{resource_pk}"
+        )
+    except Exception as e:
+        return {"error": f"Failed to read dataset metadata before replace: {e}"}
+
+    try:
+        restore_payload = _build_replace_metadata_restore_payload(metadata_before)
+    except Exception as e:
+        return {"error": f"Failed to replace dataset: {e}"}
+
+    try:
         files = _dataset_upload_files(base_file_path)
         # Match the GeoNode 5 UI replace operation: action=replace plus
         # overwrite_existing_layer stops the importer creating a clone with a
@@ -1353,9 +1445,64 @@ async def replace_dataset(
             result = await client.request(
                 "POST", "uploads/upload", data=data, files=files
             )
-        return result
     except Exception as e:
         return {"error": f"Failed to replace dataset: {e}"}
+
+    execution_id = result.get("execution_id")
+    if not execution_id:
+        return {
+            **result,
+            "warnings": ["No execution_id returned; metadata not restored."],
+        }
+
+    execution: Dict[str, Any] = {}
+    for attempt in range(REPLACE_IMPORT_MAX_POLLS):
+        try:
+            execution = await client.request(
+                "GET", f"executionrequest/{execution_id}"
+            )
+        except Exception as e:
+            return {
+                **result,
+                "warnings": [f"Could not check the dataset replace: {e}"],
+            }
+
+        if execution.get("status") in {"finished", "failed"}:
+            break
+        if attempt + 1 < REPLACE_IMPORT_MAX_POLLS:
+            await asyncio.sleep(REPLACE_IMPORT_POLL_INTERVAL_SECONDS)
+
+    status = execution.get("status")
+    if status == "failed":
+        return {
+            "error": "Dataset replace failed",
+            "execution_id": execution_id,
+            "execution": execution,
+        }
+    if status != "finished":
+        return {
+            **result,
+            "warnings": [
+                "Dataset replace did not finish within "
+                f"{REPLACE_IMPORT_MAX_POLLS} polls; metadata not restored."
+            ],
+        }
+
+    if restore_payload:
+        try:
+            async with upload_semaphore:
+                await client.request(
+                    "PATCH",
+                    f"metadata/instance/{resource_pk}",
+                    data=restore_payload,
+                )
+        except Exception as e:
+            return {
+                **result,
+                "warnings": [f"Dataset replaced but metadata restoration failed: {e}"],
+            }
+
+    return {**result, "metadata_restored": sorted(restore_payload)}
 
 
 @mcp.tool()

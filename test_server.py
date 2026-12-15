@@ -174,16 +174,22 @@ def test_update_dataset_resource_uses_async_resource_service(monkeypatch):
     assert result["changed"] == {"alternate": "geonode:fm_municipality_aal"}
 
 
-def test_replace_dataset_posts_replace_action(monkeypatch, tmp_path):
+def test_replace_dataset_waits_and_restores_metadata(monkeypatch, tmp_path):
     shp = tmp_path / "fm.shp"
     shp.write_bytes(b"shapefile")
     (tmp_path / "fm.dbf").write_bytes(b"dbf")
-    fake = _ScriptedClient({"execution_id": "exec-replace"})
+    fake = _ScriptedClient(
+        _replace_metadata_snapshot(),
+        {"execution_id": "exec-replace"},
+        {"status": "finished"},
+        {"message": "The resource was updated successfully"},
+    )
     monkeypatch.setattr(server, "get_client", lambda: fake)
 
     result = _run(server.replace_dataset(str(shp), 256))
 
-    method, endpoint, kwargs = fake.calls[0]
+    assert fake.calls[0] == ("GET", "metadata/instance/256", {})
+    method, endpoint, kwargs = fake.calls[1]
     assert (method, endpoint) == ("POST", "uploads/upload")
     assert kwargs["data"] == {
         "action": "replace",
@@ -192,7 +198,100 @@ def test_replace_dataset_posts_replace_action(monkeypatch, tmp_path):
         "store_spatial_files": "True",
     }
     assert set(kwargs["files"]) == {"base_file", "dbf_file"}
-    assert result == {"execution_id": "exec-replace"}
+    assert fake.calls[2] == ("GET", "executionrequest/exec-replace", {})
+    assert fake.calls[3] == (
+        "PATCH",
+        "metadata/instance/256",
+        {
+            "data": {
+                "title": "Original title",
+                "abstract": "Original abstract",
+                "contacts": {
+                    "owner": {"id": 1001, "label": "geodatarequest"},
+                    "pointOfContact": [{"id": 2, "label": "POC"}],
+                },
+                "supplemental_information": "Loss data",
+            }
+        },
+    )
+    assert result == {
+        "execution_id": "exec-replace",
+        "metadata_restored": [
+            "abstract",
+            "contacts",
+            "supplemental_information",
+            "title",
+        ],
+    }
+
+
+def test_replace_dataset_reports_failed_import(monkeypatch, tmp_path):
+    shp = tmp_path / "fm.shp"
+    shp.write_bytes(b"shapefile")
+    fake = _ScriptedClient(
+        _replace_metadata_snapshot(),
+        {"execution_id": "exec-failed"},
+        {"status": "failed", "log": "ogr2ogr failed"},
+    )
+    monkeypatch.setattr(server, "get_client", lambda: fake)
+
+    result = _run(server.replace_dataset(str(shp), 256))
+
+    assert result["error"] == "Dataset replace failed"
+    assert result["execution_id"] == "exec-failed"
+    assert result["execution"]["status"] == "failed"
+    assert all(call[0] != "PATCH" for call in fake.calls)
+
+
+def test_replace_dataset_warns_when_import_does_not_finish(monkeypatch, tmp_path):
+    shp = tmp_path / "fm.shp"
+    shp.write_bytes(b"shapefile")
+    fake = _ScriptedClient(
+        _replace_metadata_snapshot(),
+        {"execution_id": "exec-slow"},
+        {"status": "running"},
+        {"status": "running"},
+    )
+    monkeypatch.setattr(server, "get_client", lambda: fake)
+    monkeypatch.setattr(server, "REPLACE_IMPORT_MAX_POLLS", 2)
+    monkeypatch.setattr(server, "REPLACE_IMPORT_POLL_INTERVAL_SECONDS", 0)
+
+    result = _run(server.replace_dataset(str(shp), 256))
+
+    assert "warnings" in result
+    assert "did not finish" in result["warnings"][0]
+    assert all(call[0] != "PATCH" for call in fake.calls)
+
+
+def test_replace_dataset_warns_when_restore_patch_fails(monkeypatch, tmp_path):
+    shp = tmp_path / "fm.shp"
+    shp.write_bytes(b"shapefile")
+    fake = _ScriptedClient(
+        _replace_metadata_snapshot(),
+        {"execution_id": "exec-restore-fail"},
+        {"status": "finished"},
+        _http_error(422, '{"extraErrors": {}}'),
+    )
+    monkeypatch.setattr(server, "get_client", lambda: fake)
+
+    result = _run(server.replace_dataset(str(shp), 256))
+
+    assert result["execution_id"] == "exec-restore-fail"
+    assert "warnings" in result
+    assert "metadata restoration failed" in result["warnings"][0]
+
+
+def test_replace_dataset_aborts_if_metadata_snapshot_fails(monkeypatch, tmp_path):
+    shp = tmp_path / "fm.shp"
+    shp.write_bytes(b"shapefile")
+    fake = _ScriptedClient(_http_error(500, "boom"))
+    monkeypatch.setattr(server, "get_client", lambda: fake)
+
+    result = _run(server.replace_dataset(str(shp), 256))
+
+    assert "error" in result
+    assert "metadata" in result["error"]
+    assert len(fake.calls) == 1
 
 
 def test_upload_document_posts_to_importer(monkeypatch, tmp_path):
@@ -314,6 +413,21 @@ def test_upload_document_rejects_missing_and_conflicting_inputs(monkeypatch):
     )
     assert "error" in _run(server.upload_document(file_path="/does/not/exist.pdf"))
     assert fake.calls == []
+
+
+def _replace_metadata_snapshot(**overrides):
+    snapshot = {
+        "uuid": "uuid-256",
+        "title": "Original title",
+        "abstract": "<p>Original abstract</p>",
+        "contacts": {
+            "owner": {"id": 1001, "label": "geodatarequest"},
+            "pointOfContact": [{"id": 2, "label": "POC"}],
+        },
+        "supplemental_information": "<p>Loss data</p><script>alert(1)</script>",
+    }
+    snapshot.update(overrides)
+    return snapshot
 
 
 class _ScriptedClient:
