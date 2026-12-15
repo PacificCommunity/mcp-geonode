@@ -555,6 +555,32 @@ upload_dataset(
 
 **Note:** For Shapefiles, include all supporting files (.dbf, .shx, .prj, .sld) in the same directory.
 
+#### `replace_dataset`
+Replace the data of an existing dataset in place and restore its metadata.
+
+Uses `POST /api/v2/uploads/upload` with `action=replace` and the same
+`resource_pk`, `overwrite_existing_layer`, and `store_spatial_files` fields as
+the GeoNode UI. The tool waits for `executionrequest/{id}` to finish, then
+restores snapshot metadata (`title`, `contacts`/owner and sanitized HTML
+fields) with `PATCH /api/v2/metadata/instance/{pk}`.
+
+**Parameters:**
+- `base_file_path` (required): Path to the replacement dataset file
+- `resource_pk` (required): pk of the dataset to replace
+
+**Returns:**
+- `execution_id` and `metadata_restored` on success
+- `warnings` if the import times out or metadata restoration fails
+- `error` with `execution` if the import fails
+
+**Example:**
+```python
+replace_dataset(
+    base_file_path="/path/to/updated_dataset.gpkg",
+    resource_pk=341
+)
+```
+
 #### `upload_document`
 Upload documents or reference remote documents.
 
