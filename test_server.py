@@ -47,6 +47,32 @@ def test_configure_geonode_rejects_invalid_url():
     assert "error" in result
 
 
+def test_geonode_client_parses_json_suffix_content_types():
+    async def call_client():
+        config = server.GeoNodeConfig(base_url="https://example.org")
+        client = server.GeoNodeClient(config)
+        await client._http_client.aclose()
+
+        def handler(request):
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/schema-instance+json"},
+                json={"title": "Original title"},
+            )
+
+        client._http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        )
+        try:
+            return await client.request("GET", "metadata/instance/256")
+        finally:
+            await client.aclose()
+
+    result = _run(call_client())
+
+    assert result == {"title": "Original title"}
+
+
 def test_version_comes_from_single_source():
     """The package version must match the server's reported version."""
     from mcp_geonode._version import __version__ as source_version

@@ -428,9 +428,11 @@ class GeoNodeClient:
 
             response.raise_for_status()
 
-            # Handle different content types
+            # Handle different content types, including JSON suffixes such as
+            # application/schema-instance+json.
             content_type = response.headers.get("content-type", "")
-            if "application/json" in content_type:
+            media_type = content_type.split(";", 1)[0].strip().lower()
+            if media_type == "application/json" or media_type.endswith("+json"):
                 return response.json()
             else:
                 return {"content": response.text, "content_type": content_type}
