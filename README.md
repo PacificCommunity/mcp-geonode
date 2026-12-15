@@ -397,6 +397,7 @@ update_dataset_settings(
 
 ### Data Upload
 - `upload_dataset`: Upload spatial datasets
+- `replace_dataset`: Replace a dataset's data in place and restore its metadata
 - `upload_document`: Upload or reference documents
 - `upload_dataset_metadata_xml`: Upload an ISO 19139 metadata XML file to an existing dataset
 - `check_upload_status`: Monitor upload progress

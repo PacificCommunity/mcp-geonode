@@ -8,6 +8,9 @@ It supports resource listing, searching, uploading, downloading, user management
 
 import asyncio
 import base64
+from html import unescape
+from html.parser import HTMLParser
+import json
 import logging
 import math
 import os
@@ -176,6 +179,14 @@ PERMISSION_RETRY_DELAY_SECONDS = 1.0
 # asks for metadata that the importer cannot set at creation time.
 DOCUMENT_IMPORT_POLL_INTERVAL_SECONDS = 1.0
 DOCUMENT_IMPORT_MAX_POLLS = 60
+
+# Dataset replace is asynchronous and resets metadata; poll before restoring it.
+REPLACE_IMPORT_POLL_INTERVAL_SECONDS = 1.0
+REPLACE_IMPORT_MAX_POLLS = 60
+_HTML_LIKE_PATTERN = re.compile(r"<\s*/?\s*[a-zA-Z][^>]*>")
+_DANGEROUS_HTML_TAGS = frozenset(
+    {"script", "style", "noscript", "iframe", "object", "embed"}
+)
 
 
 def _safe_filename(name: Optional[str], fallback: str) -> str:
@@ -366,6 +377,7 @@ class GeoNodeClient:
         params: Optional[Dict[str, Any]] = None,
         data: Optional[Dict[str, Any]] = None,
         files: Optional[Dict[str, Any]] = None,
+        form: bool = False,
     ) -> Dict[str, Any]:
         """Make HTTP request to GeoNode API."""
         url = f"{self.api_base}/{endpoint.lstrip('/')}"
@@ -396,7 +408,12 @@ class GeoNodeClient:
                 )
             else:
                 response = await client.request(
-                    method, url, headers=self.headers, params=params, json=data
+                    method,
+                    url,
+                    headers=self.headers,
+                    params=params,
+                    data=data if form else None,
+                    json=None if form else data,
                 )
 
             logger.debug(
@@ -411,9 +428,11 @@ class GeoNodeClient:
 
             response.raise_for_status()
 
-            # Handle different content types
+            # Handle different content types, including JSON suffixes such as
+            # application/schema-instance+json.
             content_type = response.headers.get("content-type", "")
-            if "application/json" in content_type:
+            media_type = content_type.split(";", 1)[0].strip().lower()
+            if media_type == "application/json" or media_type.endswith("+json"):
                 return response.json()
             else:
                 return {"content": response.text, "content_type": content_type}
@@ -1231,6 +1250,111 @@ async def download_asset(
     }
 
 
+def _dataset_upload_files(base_file_path: str) -> Dict[str, Any]:
+    """Build the multipart files mapping for a dataset upload or replace."""
+    files: Dict[str, Any] = {}
+    base_name = os.path.splitext(base_file_path)[0]
+    file_ext = os.path.splitext(base_file_path)[1].lower()
+
+    with open(base_file_path, "rb") as f:
+        files["base_file"] = (
+            os.path.basename(base_file_path),
+            f.read(),
+            "application/octet-stream",
+        )
+
+    if file_ext == ".shp":
+        for ext in [".dbf", ".shx", ".prj", ".sld"]:
+            support_file = base_name + ext
+            if os.path.exists(support_file):
+                with open(support_file, "rb") as f:
+                    files[ext[1:] + "_file"] = (
+                        os.path.basename(support_file),
+                        f.read(),
+                        "application/octet-stream",
+                    )
+    return files
+
+
+class _MetadataTextExtractor(HTMLParser):
+    """Collect visible text while dropping dangerous tag contents."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._skip_depth = 0
+        self._parts: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        if tag.lower() in _DANGEROUS_HTML_TAGS:
+            self._skip_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in _DANGEROUS_HTML_TAGS and self._skip_depth:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self._parts.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        if self._skip_depth == 0:
+            self._parts.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if self._skip_depth == 0:
+            self._parts.append(f"&#{name};")
+
+    def get_text(self) -> str:
+        return "".join(self._parts)
+
+
+def _sanitize_metadata_restore_value(value: Any) -> Any:
+    """Recursively strip HTML-like markup from strings, mimicking GeoNode's sanitizer."""
+    if isinstance(value, dict):
+        return {
+            key: _sanitize_metadata_restore_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_metadata_restore_value(item) for item in value]
+    if isinstance(value, str):
+        normalized = unescape(value)
+        if not _HTML_LIKE_PATTERN.search(normalized):
+            return value
+        extractor = _MetadataTextExtractor()
+        extractor.feed(value)
+        extractor.close()
+        text = extractor.get_text()
+        decoded = unescape(text)
+        if not _HTML_LIKE_PATTERN.search(decoded):
+            return text
+        while _HTML_LIKE_PATTERN.search(decoded):
+            decoded = _HTML_LIKE_PATTERN.sub("", decoded)
+        return decoded
+    return value
+
+
+def _build_replace_metadata_restore_payload(
+    metadata: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Build the PATCH metadata/instance payload needed to restore replace-clobbered data."""
+    if not isinstance(metadata, dict):
+        raise ValueError("Metadata snapshot must be a JSON object")
+
+    payload: Dict[str, Any] = {}
+    if "title" in metadata:
+        payload["title"] = _sanitize_metadata_restore_value(metadata["title"])
+    if "contacts" in metadata:
+        payload["contacts"] = _sanitize_metadata_restore_value(metadata["contacts"])
+    for key, value in metadata.items():
+        if key in {"uuid", "title", "contacts"}:
+            continue
+        sanitized = _sanitize_metadata_restore_value(value)
+        if sanitized != value:
+            payload[key] = sanitized
+    return payload
+
+
 @mcp.tool()
 async def upload_dataset(
     base_file_path: str,
@@ -1259,31 +1383,7 @@ async def upload_dataset(
         if not os.path.exists(base_file_path):
             return {"error": f"File not found: {base_file_path}"}
 
-        # Prepare files for upload
-        files = {}
-        base_name = os.path.splitext(base_file_path)[0]
-        file_ext = os.path.splitext(base_file_path)[1].lower()
-
-        # Main file
-        with open(base_file_path, "rb") as f:
-            files["base_file"] = (
-                os.path.basename(base_file_path),
-                f.read(),
-                "application/octet-stream",
-            )
-
-        # For shapefiles, include supporting files
-        if file_ext == ".shp":
-            for ext in [".dbf", ".shx", ".prj", ".sld"]:
-                support_file = base_name + ext
-                if os.path.exists(support_file):
-                    with open(support_file, "rb") as f:
-                        field_name = ext[1:] + "_file"  # .dbf -> dbf_file
-                        files[field_name] = (
-                            os.path.basename(support_file),
-                            f.read(),
-                            "application/octet-stream",
-                        )
+        files = _dataset_upload_files(base_file_path)
 
         # Prepare form data
         data = {}
@@ -1303,6 +1403,128 @@ async def upload_dataset(
         return result
     except Exception as e:
         return {"error": f"Failed to upload dataset: {e}"}
+
+
+@mcp.tool()
+async def replace_dataset(
+    base_file_path: str,
+    resource_pk: int,
+) -> Dict[str, Any]:
+    """
+    Replace the data of an existing dataset in place and restore its metadata.
+
+    Uses GeoNode's importer ``action=replace``, which keeps the dataset's pk,
+    uuid, permissions and style while replacing its features. GeoNode resets
+    the title and owner during replace, so this tool snapshots metadata before
+    uploading, waits for the asynchronous execution to finish, then restores
+    the title and contacts (owner) plus sanitized values for metadata fields
+    containing HTML-like markup so GeoNode's sanitizer accepts the update.
+
+    Args:
+        base_file_path: Path to the replacement dataset file (e.g. .shp, .gpkg)
+        resource_pk: pk of the dataset whose data should be replaced
+
+    Returns:
+        Dictionary containing the importer execution information and
+        ``metadata_restored`` field names, or warnings on timeout/restore failure
+    """
+    client = get_client()
+
+    if not os.path.exists(base_file_path):
+        return {"error": f"File not found: {base_file_path}"}
+
+    try:
+        metadata_before = await client.request(
+            "GET", f"metadata/instance/{resource_pk}"
+        )
+    except Exception as e:
+        return {"error": f"Failed to read dataset metadata before replace: {e}"}
+
+    try:
+        restore_payload = _build_replace_metadata_restore_payload(metadata_before)
+    except Exception as e:
+        return {"error": f"Failed to replace dataset: {e}"}
+
+    try:
+        files = _dataset_upload_files(base_file_path)
+        # Match the GeoNode 5 UI replace operation: action=replace plus
+        # overwrite_existing_layer stops the importer creating a clone with a
+        # UUID-suffixed alternate.
+        data = {
+            "action": "replace",
+            "resource_pk": str(resource_pk),
+            "overwrite_existing_layer": "True",
+            "store_spatial_files": "True",
+        }
+
+        async with upload_semaphore:
+            result = await client.request(
+                "POST", "uploads/upload", data=data, files=files
+            )
+    except Exception as e:
+        return {"error": f"Failed to replace dataset: {e}"}
+
+    execution_id = result.get("execution_id")
+    if not execution_id:
+        return {
+            **result,
+            "warnings": ["No execution_id returned; metadata not restored."],
+        }
+
+    execution: Dict[str, Any] = {}
+    for attempt in range(REPLACE_IMPORT_MAX_POLLS):
+        try:
+            raw_execution = await client.request(
+                "GET", f"executionrequest/{execution_id}"
+            )
+        except Exception as e:
+            return {
+                **result,
+                "warnings": [f"Could not check the dataset replace: {e}"],
+            }
+
+        execution = (
+            raw_execution["request"]
+            if isinstance(raw_execution, dict)
+            and isinstance(raw_execution.get("request"), dict)
+            else raw_execution
+        )
+        if execution.get("status") in {"finished", "failed"}:
+            break
+        if attempt + 1 < REPLACE_IMPORT_MAX_POLLS:
+            await asyncio.sleep(REPLACE_IMPORT_POLL_INTERVAL_SECONDS)
+
+    status = execution.get("status")
+    if status == "failed":
+        return {
+            "error": "Dataset replace failed",
+            "execution_id": execution_id,
+            "execution": execution,
+        }
+    if status != "finished":
+        return {
+            **result,
+            "warnings": [
+                "Dataset replace did not finish within "
+                f"{REPLACE_IMPORT_MAX_POLLS} polls; metadata not restored."
+            ],
+        }
+
+    if restore_payload:
+        try:
+            async with upload_semaphore:
+                await client.request(
+                    "PATCH",
+                    f"metadata/instance/{resource_pk}",
+                    data=restore_payload,
+                )
+        except Exception as e:
+            return {
+                **result,
+                "warnings": [f"Dataset replaced but metadata restoration failed: {e}"],
+            }
+
+    return {**result, "metadata_restored": sorted(restore_payload)}
 
 
 @mcp.tool()
@@ -1528,7 +1750,64 @@ async def delete_resource(resource_id: int) -> Dict[str, Any]:
     client = get_client()
 
     try:
-        await client.request("DELETE", f"resources/{resource_id}")
+        handle = None
+        try:
+            # GeoNode 5 exposes deletion as a sub-resource and runs it
+            # asynchronously; older releases accept DELETE on the resource.
+            handle = await client.request("DELETE", f"resources/{resource_id}/delete")
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code not in (404, 405):
+                raise
+            handle = await client.request("DELETE", f"resources/{resource_id}")
+
+        execution_id = handle.get("execution_id") if isinstance(handle, dict) else None
+        if execution_id:
+            execution = {}
+            for _ in range(30):
+                await asyncio.sleep(1)
+                execution = await client.request(
+                    "GET", f"executionrequest/{execution_id}"
+                )
+                if isinstance(execution, dict) and isinstance(
+                    execution.get("request"), dict
+                ):
+                    execution = execution["request"]
+                state = execution.get("status")
+                if state == "finished":
+                    try:
+                        await client.request("GET", f"resources/{resource_id}")
+                    except httpx.HTTPStatusError as verify_err:
+                        if verify_err.response.status_code == 404:
+                            return {
+                                "message": (
+                                    f"Resource {resource_id} deleted successfully"
+                                ),
+                                "execution": execution,
+                            }
+                        raise
+                    return {
+                        "error": (
+                            f"Deletion of resource {resource_id} reported finished "
+                            "but the resource still exists"
+                        ),
+                        "execution": execution,
+                    }
+                if state == "failed":
+                    return {
+                        "error": (
+                            f"Deletion of resource {resource_id} failed: "
+                            f"{execution.get('log') or 'see execution request'}"
+                        ),
+                        "execution": execution,
+                    }
+            return {
+                "message": (
+                    f"Deletion of resource {resource_id} was accepted but has "
+                    "not finished yet"
+                ),
+                "execution": execution,
+            }
+
         return {"message": f"Resource {resource_id} deleted successfully"}
     except TimeoutError:
         # The DELETE itself timed out client-side, so we don't actually know
@@ -1919,6 +2198,94 @@ async def update_dataset_settings(
         return dataset_update_result
     except Exception as e:
         return {"error": f"Failed to update dataset settings: {e}"}
+
+
+@mcp.tool()
+async def update_dataset_resource(
+    dataset_id: int,
+    values: Dict[str, Any],
+    notify: bool = False,
+) -> Dict[str, Any]:
+    """
+    Update Dataset model fields through GeoNode's async resource service.
+
+    Use this for fields the metadata editor and the dataset serializer do not
+    expose, such as ``name``, ``alternate``, ``store``, ``workspace`` or
+    ``typename``. The change runs asynchronously; this tool waits for the
+    execution to finish and reads the dataset back.
+
+    Args:
+        dataset_id: pk of the dataset to update
+        values: Dataset fields to set, e.g. {"alternate": "geonode:layer"};
+            relation fields such as ``default_style`` take the style pk
+        notify: Whether GeoNode should notify users about the update
+
+    Returns:
+        Dictionary containing the final execution and the changed fields
+    """
+    client = get_client()
+
+    try:
+        before_payload = await client.request("GET", f"datasets/{dataset_id}")
+        before = before_payload.get("dataset") or before_payload
+        uuid = before.get("uuid")
+        if not uuid:
+            return {"error": f"Dataset {dataset_id} has no uuid"}
+
+        handle = await client.request(
+            "PUT",
+            f"resources/{dataset_id}/update",
+            data={
+                "id": uuid,
+                "vals": json.dumps(values),
+                "notify": "true" if notify else "false",
+            },
+            form=True,
+        )
+        execution_id = handle.get("execution_id") if isinstance(handle, dict) else None
+        execution: Dict[str, Any] = {}
+        if execution_id:
+            for _ in range(15):
+                await asyncio.sleep(1)
+                execution = await client.request(
+                    "GET", f"executionrequest/{execution_id}"
+                )
+                if isinstance(execution, dict) and isinstance(
+                    execution.get("request"), dict
+                ):
+                    execution = execution["request"]
+                if execution.get("status") == "finished":
+                    break
+                if execution.get("status") == "failed":
+                    return {
+                        "error": (
+                            "Resource update failed: "
+                            f"{execution.get('log') or 'see execution request'}"
+                        ),
+                        "execution": execution,
+                    }
+            else:
+                return {
+                    "message": "Update was accepted but has not finished yet",
+                    "execution": execution,
+                    "execution_id": execution_id,
+                }
+
+        after_payload = await client.request("GET", f"datasets/{dataset_id}")
+        after = after_payload.get("dataset") or after_payload
+        changed = {
+            key: after.get(key)
+            for key in values
+            if before.get(key) != after.get(key)
+        }
+        return {
+            "message": "Dataset resource updated",
+            "requested": values,
+            "changed": changed,
+            "execution": execution,
+        }
+    except Exception as e:
+        return {"error": f"Failed to update dataset resource: {e}"}
 
 
 @mcp.tool()
