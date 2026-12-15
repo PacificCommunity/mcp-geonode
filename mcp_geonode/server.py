@@ -1278,7 +1278,7 @@ class _MetadataTextExtractor(HTMLParser):
     """Collect visible text while dropping dangerous tag contents."""
 
     def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
+        super().__init__(convert_charrefs=False)
         self._skip_depth = 0
         self._parts: List[str] = []
 
@@ -1293,6 +1293,14 @@ class _MetadataTextExtractor(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._skip_depth == 0:
             self._parts.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        if self._skip_depth == 0:
+            self._parts.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if self._skip_depth == 0:
+            self._parts.append(f"&#{name};")
 
     def get_text(self) -> str:
         return "".join(self._parts)
@@ -1312,9 +1320,15 @@ def _sanitize_metadata_restore_value(value: Any) -> Any:
         if not _HTML_LIKE_PATTERN.search(normalized):
             return value
         extractor = _MetadataTextExtractor()
-        extractor.feed(normalized)
+        extractor.feed(value)
         extractor.close()
-        return extractor.get_text()
+        text = extractor.get_text()
+        decoded = unescape(text)
+        if not _HTML_LIKE_PATTERN.search(decoded):
+            return text
+        while _HTML_LIKE_PATTERN.search(decoded):
+            decoded = _HTML_LIKE_PATTERN.sub("", decoded)
+        return decoded
     return value
 
 
@@ -1458,7 +1472,7 @@ async def replace_dataset(
     execution: Dict[str, Any] = {}
     for attempt in range(REPLACE_IMPORT_MAX_POLLS):
         try:
-            execution = await client.request(
+            raw_execution = await client.request(
                 "GET", f"executionrequest/{execution_id}"
             )
         except Exception as e:
@@ -1467,6 +1481,12 @@ async def replace_dataset(
                 "warnings": [f"Could not check the dataset replace: {e}"],
             }
 
+        execution = (
+            raw_execution["request"]
+            if isinstance(raw_execution, dict)
+            and isinstance(raw_execution.get("request"), dict)
+            else raw_execution
+        )
         if execution.get("status") in {"finished", "failed"}:
             break
         if attempt + 1 < REPLACE_IMPORT_MAX_POLLS:

@@ -294,6 +294,100 @@ def test_replace_dataset_aborts_if_metadata_snapshot_fails(monkeypatch, tmp_path
     assert len(fake.calls) == 1
 
 
+def test_replace_dataset_handles_nested_execution_status(monkeypatch, tmp_path):
+    shp = tmp_path / "fm.shp"
+    shp.write_bytes(b"shapefile")
+    fake = _ScriptedClient(
+        _replace_metadata_snapshot(),
+        {"execution_id": "exec-nested"},
+        {"request": {"status": "finished"}},
+        {"message": "The resource was updated successfully"},
+    )
+    monkeypatch.setattr(server, "get_client", lambda: fake)
+
+    result = _run(server.replace_dataset(str(shp), 256))
+
+    assert fake.calls[3][0:2] == ("PATCH", "metadata/instance/256")
+    assert result["execution_id"] == "exec-nested"
+    assert "metadata_restored" in result
+
+
+def test_replace_dataset_reports_nested_failed_execution(monkeypatch, tmp_path):
+    shp = tmp_path / "fm.shp"
+    shp.write_bytes(b"shapefile")
+    fake = _ScriptedClient(
+        _replace_metadata_snapshot(),
+        {"execution_id": "exec-nested-fail"},
+        {"request": {"status": "failed", "log": "nested boom"}},
+    )
+    monkeypatch.setattr(server, "get_client", lambda: fake)
+
+    result = _run(server.replace_dataset(str(shp), 256))
+
+    assert result["error"] == "Dataset replace failed"
+    assert result["execution"]["status"] == "failed"
+    assert all(call[0] != "PATCH" for call in fake.calls)
+
+
+def test_replace_dataset_warns_without_execution_id(monkeypatch, tmp_path):
+    shp = tmp_path / "fm.shp"
+    shp.write_bytes(b"shapefile")
+    fake = _ScriptedClient(_replace_metadata_snapshot(), {"detail": "accepted"})
+    monkeypatch.setattr(server, "get_client", lambda: fake)
+
+    result = _run(server.replace_dataset(str(shp), 256))
+
+    assert result == {
+        "detail": "accepted",
+        "warnings": ["No execution_id returned; metadata not restored."],
+    }
+    assert [call[:2] for call in fake.calls] == [
+        ("GET", "metadata/instance/256"),
+        ("POST", "uploads/upload"),
+    ]
+
+
+def test_replace_dataset_warns_when_poll_fails(monkeypatch, tmp_path):
+    shp = tmp_path / "fm.shp"
+    shp.write_bytes(b"shapefile")
+    fake = _ScriptedClient(
+        _replace_metadata_snapshot(),
+        {"execution_id": "exec-poll-error"},
+        _http_error(500, "poll failed"),
+    )
+    monkeypatch.setattr(server, "get_client", lambda: fake)
+
+    result = _run(server.replace_dataset(str(shp), 256))
+
+    assert result["execution_id"] == "exec-poll-error"
+    assert "Could not check the dataset replace" in result["warnings"][0]
+    assert all(call[0] != "PATCH" for call in fake.calls)
+
+
+def test_replace_dataset_aborts_on_non_dict_metadata_snapshot(monkeypatch, tmp_path):
+    shp = tmp_path / "fm.shp"
+    shp.write_bytes(b"shapefile")
+    fake = _ScriptedClient(["not", "an", "object"])
+    monkeypatch.setattr(server, "get_client", lambda: fake)
+
+    result = _run(server.replace_dataset(str(shp), 256))
+
+    assert "Metadata snapshot must be a JSON object" in result["error"]
+    assert len(fake.calls) == 1
+
+
+def test_sanitize_metadata_restore_value_avoids_html_like_output():
+    cases = {
+        "<p>Use &amp;lt;b&amp;gt; literally</p>": "Use &amp;lt;b&amp;gt; literally",
+        "Use &lt;script&gt; tags carefully": "Use  tags carefully",
+        "<p>a < b > c</p>": "a  c",
+    }
+    for value, expected in cases.items():
+        sanitized = server._sanitize_metadata_restore_value(value)
+        assert server._HTML_LIKE_PATTERN.search(server.unescape(sanitized)) is None
+        assert sanitized == expected
+
+
 def test_upload_document_posts_to_importer(monkeypatch, tmp_path):
     pdf = tmp_path / "policy.pdf"
     pdf.write_bytes(b"%PDF-1.4")
